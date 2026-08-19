@@ -209,6 +209,28 @@ def get_zlm_base_url() -> str:
         return f"https://127.0.0.1:{ssl_port}"
 
 
+def get_zlm_secret() -> str:
+    """
+    获取 ZLMediaKit 的 api.secret。
+
+    本 fork 对所有内部 API（含 delStreamProxy）一律强制鉴权，而 get_forward_headers()
+    只透传 cookie —— 对浏览器调用够用，但对 `POST /index/pyapi/xxx?secret=...` 这种
+    没有 cookie 的调用会被拒，返回 "Please login first"。后果不是报错这么简单：
+    下面三处 delStreamProxy 都把失败降级成一条 warn 日志然后照样删库，于是数据库记录
+    没了、ZLM 侧的 PlayerProxy 却还在跑，变成谁都管不到的孤儿代理。
+    （2026-08-18 在 SIT 实际发生过，6 条 BY_* 流全中，最后要手工调 ZLM 原生 API 清理。）
+
+    这里直接读服务端自己的 secret，不依赖调用方怎么鉴权。strip() 不能省：本 fork 首次
+    启动若发现用的是配置文件里的默认 secret，会重新生成并写回 config.ini，读回来的值
+    可能带不可见的尾随空白/CR，会造成同样具有误导性的鉴权失败。
+    """
+    try:
+        secret = mk_loader.get_config("api.secret") or ""
+    except Exception:
+        return ""
+    return str(secret).strip()
+
+
 def get_forward_headers(request: Request) -> dict:
     """
     从入站请求中提取需要透传给 ZLMediaKit 的 headers（目前仅 cookie）。
@@ -683,7 +705,7 @@ async def del_stream_proxy(request: Request):
             zlm_url = f"{get_zlm_base_url()}/index/api/delStreamProxy"
             response = await client.post(
                 zlm_url,
-                data={"key": key},
+                data={"key": key, "secret": get_zlm_secret()},
                 headers=get_forward_headers(request),
             )
             zlm_result = response.json()
@@ -835,7 +857,7 @@ async def update_stream_proxy(request: Request):
                 zlm_del_url = f"{get_zlm_base_url()}/index/api/delStreamProxy"
                 del_resp = await client.post(
                     zlm_del_url,
-                    data={"key": key},
+                    data={"key": key, "secret": get_zlm_secret()},
                     headers=get_forward_headers(request),
                 )
                 del_result = del_resp.json()
@@ -977,7 +999,7 @@ async def toggle_stream_proxy_mode(request: Request):
             try:
                 response = await client.post(
                     zlm_url,
-                    data={"key": key},
+                    data={"key": key, "secret": get_zlm_secret()},
                     headers=get_forward_headers(request),
                 )
                 zlm_result = response.json()
