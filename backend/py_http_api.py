@@ -567,7 +567,8 @@ async def add_stream_proxy(request: Request):
         else:
             on_demand = bool(raw_on_demand)
 
-        # force: 强制添加模式，1=拉流失败也写库；同时透传给 ZLM 的 force 参数
+        # force: 旧参数，保留解析以兼容旧调用方。非按需代理现在总是以 force=True 交给 ZLM
+        # （首次拉流失败也保留并持续重试），所以它已不再影响行为，见下方说明。
         raw_force = data.get("force", 0)
         if isinstance(raw_force, str):
             force = 1 if raw_force in ("1", "true", "yes") else 0
@@ -591,7 +592,7 @@ async def add_stream_proxy(request: Request):
             else:
                 return {"code": -1, "msg": "写入数据库失败，vhost/app/stream 组合可能已存在"}
 
-        # 普通/强制模式：通过 mk_loader.add_stream_proxy 调用 ZLMediaKit
+        # 普通模式：先写库，再通过 mk_loader.add_stream_proxy 调用 ZLMediaKit
         # 构造传给 mk_loader 的 opt 参数（地址级 + custom + protocol）
         proxy_record_tmp = {
             "vhost": vhost, "app": app, "stream": stream,
@@ -602,39 +603,48 @@ async def add_stream_proxy(request: Request):
             proxy_record_tmp, url, first_url_params
         )
 
-        add_result_holder = {}
+        # 先写库：写库失败（例如 vhost/app/stream 已存在）就不再向 ZLM 添加，
+        # 避免出现 ZLM 有代理、数据库却没有记录的情况。
+        pid = db.add_pull_proxy({
+            "vhost": vhost,
+            "app": app,
+            "stream": stream,
+            "remark": remark,
+            "custom_params": custom_params,
+            "protocol_params": protocol_params,
+            "on_demand": 0,
+        })
+        if not pid:
+            return {"code": -1, "msg": "写入数据库失败，vhost/app/stream 组合可能已存在"}
+        db.set_proxy_urls(pid, urls_list)
 
+        # mk_loader.add_stream_proxy 是异步的：它把任务投递到 ZLM 的 poller 后立即返回，
+        # 首次拉流的结果要数秒后才经回调送达，在这里同步读取永远拿不到。
+        # 以前用 force=0 并在调用后立刻读取结果：读到的总是"成功"，而 ZLM 在首次拉流失败时
+        # 会删除代理，于是数据库有记录、ZLM 却没有，直到 MediaServer 重启时 pull_proxy_restore
+        # 才补回（SIT BY_D-BAC001_HD，2026-12-10）。非按需代理的语义是"一直拉流"，所以与
+        # pull_proxy_restore、update_stream_proxy、按需切换等其它入口一致，一律 force=True：
+        # 首次拉流失败时 ZLM 保留代理并持续重试，直到源站恢复。请求中的 force 参数因此不再影响行为。
         def _add_cb(err, key):
-            add_result_holder["err"] = err
-            add_result_holder["key"] = key
+            if err:
+                mk_logger.log_warn(f"add_stream_proxy | ZLM 返回: {err}, key={key}")
+            else:
+                mk_logger.log_info(f"add_stream_proxy | 已提交拉流（失败会自动重试）, key={key}")
 
-        mk_loader.add_stream_proxy(
-            vhost, app, stream, url,
-            _add_cb,
-            retry_count=retry_count_tmp,
-            force=bool(force),
-            timeout_sec=timeout_sec_tmp,
-            opt=opt_tmp,
-        )
-
-        add_err = add_result_holder.get("err")
-        if not add_err or force:
-            pid = db.add_pull_proxy({
-                "vhost": vhost,
-                "app": app,
-                "stream": stream,
-                "remark": remark,
-                "custom_params": custom_params,
-                "protocol_params": protocol_params,
-                "on_demand": 0,
-            })
-            if pid:
-                db.set_proxy_urls(pid, urls_list)
-            if add_err:
-                return {"code": 0, "msg": f"强制添加成功（ZLM: {add_err}）"}
-            return {"code": 0, "msg": "添加成功"}
-        else:
-            return {"code": -1, "msg": f"添加失败: {add_err}"}
+        try:
+            mk_loader.add_stream_proxy(
+                vhost, app, stream, url,
+                _add_cb,
+                retry_count=retry_count_tmp,
+                force=True,
+                timeout_sec=timeout_sec_tmp,
+                opt=opt_tmp,
+            )
+        except Exception:
+            # 未能提交给 ZLM：撤销刚写入的记录（pull_proxy_urls 随外键级联删除），保持两边一致
+            db.delete_pull_proxy(vhost, app, stream)
+            raise
+        return {"code": 0, "msg": "添加成功", "data": {"id": pid}}
     except Exception as e:
         mk_logger.log_warn(f"添加拉流代理失败: {e}")
         return {"code": -1, "msg": f"添加失败: {str(e)}"}
